@@ -1,10 +1,11 @@
 from dotenv import load_dotenv
 import os
-import io
+import csv
+import json
+from pathlib import Path
 import requests
 from bs4 import BeautifulSoup
-from datetime import datetime, timedelta, timezone
-from minio import Minio
+from datetime import datetime, timezone
 
 load_dotenv(dotenv_path=".env.local")  # 👈 explicitly load your file
 
@@ -49,52 +50,25 @@ for page in range(1, 20):  # Pages 1 to 10
 sorted_items = sorted(ITEMS, key=lambda x: x["score"], reverse=True)
 
 
-# Create CSV content in-memory
-csv_buffer = io.StringIO()
-csv_buffer.write("title,link,score\n")
-for item in sorted_items:
-    csv_buffer.write(f'"{item["title"]}","{item["link"]}",{item["score"]}\n')
+if not sorted_items:
+    raise RuntimeError("No stories found, skipping digest publication")
 
-# Convert to bytes (Minio requires binary stream)
-csv_bytes = io.BytesIO(csv_buffer.getvalue().encode("utf-8"))
+date = datetime.now(timezone.utc).date().isoformat()
+docs = Path("docs")
+csv_path = docs / "data" / f"hn-digest-{date}.csv"
+index_path = docs / "digest.json"
+history = json.loads(index_path.read_text(encoding="utf-8")) if index_path.exists() else []
+entry = {"date": date, "csv": csv_path.relative_to(docs).as_posix()}
+digests = [entry] + [item for item in history if item["date"] != date]
 
-# Hetzner S3 config
-client = Minio(
-    endpoint=os.environ["HETZNER_ENDPOINT"].replace("https://", ""),  # just host:port
-    access_key=os.environ["HETZNER_ACCESS_KEY"],
-    secret_key=os.environ["HETZNER_SECRET_KEY"],
-    secure=True
-)
+csv_path.parent.mkdir(parents=True, exist_ok=True)
+with csv_path.open("w", encoding="utf-8", newline="") as output:
+    writer = csv.DictWriter(output, fieldnames=["title", "link", "score"], lineterminator="\n")
+    writer.writeheader()
+    writer.writerows(sorted_items)
 
-bucket = os.environ["HETZNER_BUCKET"]
-filename = f"hn-digest-{datetime.now(timezone.utc).strftime('%Y-%m-%d')}.csv"
-
-# Upload
-client.put_object(
-    bucket_name=bucket,
-    object_name=filename,
-    data=csv_bytes,
-    length=csv_bytes.getbuffer().nbytes,
-    content_type="text/csv"
-)
-url = client.presigned_get_object(
-    bucket_name=bucket,
-    object_name=filename,
-    expires=timedelta(days=7)  # URL valid for 7 days
-)
-if not url:
-    print("ERROR: URL was not generated")
-    exit(1)
-
-print(f"🔗 Presigned URL: {url}")
-
-print(f"✅ Uploaded to Hetzner: {filename}")
-
-print(f"📦 CSV file size: {csv_bytes.getbuffer().nbytes} bytes")
-
-# Output for GitHub Actions
-with open(os.environ.get("GITHUB_OUTPUT", "digest-output.txt"), "a") as f:
-    f.write(f"digest_url={url}\n")
+index_path.write_text(json.dumps(digests, indent=2) + "\n", encoding="utf-8")
+print(f"Archived {len(sorted_items)} stories in {csv_path}")
 
 # === Create HTML and text body for email ===
 html_body = "<html><body>"
